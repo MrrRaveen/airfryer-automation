@@ -1,0 +1,42 @@
+name: Auto Publish 3 Air Fryer Recipes Daily
+
+on:
+  schedule:
+    - cron: '0 6,14,22 * * *'   # Runs 3 times a day (every 8 hours)
+  workflow_dispatch:             # Allows you to click "Run workflow" manually to test
+
+permissions:
+  contents: write                # Needed to save generated recipe images to the repo
+
+jobs:
+  publish-recipe:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Generate and Publish Recipe
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          BLOG_ID: ${{ secrets.BLOG_ID }}
+          BLOGGER_CLIENT_ID: ${{ secrets.BLOGGER_CLIENT_ID }}
+          BLOGGER_CLIENT_SECRET: ${{ secrets.BLOGGER_CLIENT_SECRET }}
+          BLOGGER_REFRESH_TOKEN: ${{ secrets.BLOGGER_REFRESH_TOKEN }}
+        run: python bot.py
+
+      - name: Commit generated recipe image to repository
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add images/
+          git diff --staged --quiet || git commit -m "Add generated recipe image"
+          git push
