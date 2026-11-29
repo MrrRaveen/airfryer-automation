@@ -1,0 +1,5 @@
+google-genai
+google-auth
+google-api-python-client
+feedparser
+requests
