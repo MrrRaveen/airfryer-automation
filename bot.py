@@ -14,6 +14,7 @@ from googleapiclient.discovery import build
 from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps
 from pydantic import BaseModel, Field
 
+# Strictly matched to your website categories (Title Case)
 ALLOWED_LABELS = [
     "Appetizer",
     "Beverages",
@@ -57,6 +58,7 @@ def get_blogger_service():
 
 
 def get_existing_posts(service):
+    """Fetches recent posts to prevent duplicates and provide internal backlinks."""
     try:
         res = service.posts().list(blogId=BLOG_ID, maxResults=30, fetchBodies=False).execute()
         items = res.get("items", [])
@@ -67,11 +69,15 @@ def get_existing_posts(service):
 
 
 def get_google_trends_context():
+    """Fetches live daily trends from Google Trends RSS to inspire timely recipe angles."""
     trends = []
     for geo in ["US", "GB"]:
-        feed = feedparser.parse(f"https://trends.google.com/trending/rss?geo={geo}")
-        for entry in feed.entries[:15]:
-            trends.append(entry.title)
+        try:
+            feed = feedparser.parse(f"https://trends.google.com/trending/rss?geo={geo}")
+            for entry in feed.entries[:15]:
+                trends.append(entry.title)
+        except Exception as e:
+            print(f"Warning fetching Google Trends ({geo}): {e}", flush=True)
     return list(dict.fromkeys(trends))[:20]
 
 
@@ -84,7 +90,7 @@ def generate_recipe_data(existing_posts, trends):
         if existing_posts
         else "No existing posts yet."
     )
-    current_month = datetime.datetime.utcnow().strftime("%B %Y")
+    current_month = datetime.datetime.now(datetime.timezone.utc).strftime("%B %Y")
 
     prompt = f"""
     You are an expert food blogger, Pinterest marketer, and SEO specialist running an Air Fryer recipe website ({SITE_DOMAIN}).
@@ -94,7 +100,7 @@ def generate_recipe_data(existing_posts, trends):
     Task:
     1. Pick a high-search-demand, popular Air Fryer recipe idea right now.
     2. DO NOT duplicate any of these already-published recipes: {', '.join(existing_titles)}.
-    3. Choose ONLY ONE category label from this exact list: {ALLOWED_LABELS}.
+    3. Choose ONLY ONE category label from this exact list: {ALLOWED_LABELS}. Make sure the recipe genuinely fits that category.
     4. Also generate punchy, short text overlays for 2 Pinterest pins (`pin1_headline`, `pin1_subtitle`, `pin2_headline`, `pin2_subtitle`) and an SEO `pinterest_description`.
     5. Write a comprehensive, easy-to-understand, SEO-optimized HTML blog post (`html_content`).
        - Use clean semantic HTML (`<p>`, `<h2>`, `<h3>`, `<ul>`, `<ol>`, `<table>`, `<strong>`). Do NOT include `<html>`, `<head>`, `<body>`, or `<h1>` tags.
@@ -109,23 +115,43 @@ def generate_recipe_data(existing_posts, trends):
          * Valid `<script type="application/ld+json">` Recipe Schema at the bottom.
        - Internal Backlinks: Naturally embed 2 to 3 `<a href="...">` links to relevant existing posts from:
          {internal_links_list}
-       - External Backlinks: Naturally embed 1 to 2 `<a href="..." target="_blank" rel="noopener noreferrer">` links to authoritative sources (like USDA food safety temperature charts or USDA FoodData Central).
+       - External Backlinks: Naturally embed 1 to 2 `<a href="..." target="_blank" rel="noopener noreferrer">` links to authoritative sources (such as `https://www.fsis.usda.gov/food-safety/safe-food-handling-and-preparation/food-safety-basics/safe-temperature-charts` or `https://fdc.nal.usda.gov/`).
     """
 
-    response = client.models.generate_content(
-        model="gemini-3.8-flash",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=RecipePost,
-            temperature=0.7,
-        ),
-    )
-    return json.loads(response.text)
+    max_attempts = 5
+    for attempt in range(1, max_attempts + 1):
+        try:
+            response = client.models.generate_content(
+                model="gemini-3.8-flash",
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=RecipePost,
+                    temperature=0.7,
+                ),
+            )
+            return json.loads(response.text)
+        except Exception as e:
+            err_str = str(e)
+            is_transient = (
+                "503" in err_str
+                or "UNAVAILABLE" in err_str
+                or "429" in err_str
+                or "RESOURCE_EXHAUSTED" in err_str
+            )
+            if is_transient and attempt < max_attempts:
+                wait_seconds = 5 * (2 ** (attempt - 1))  # 5s, 10s, 20s, 40s
+                print(
+                    f"Gemini busy ({err_str[:80]}). Retrying in {wait_seconds}s (attempt {attempt}/{max_attempts})...",
+                    flush=True,
+                )
+                time.sleep(wait_seconds)
+            else:
+                raise
 
 
 def generate_and_save_image(image_prompt, slug):
-    """Generates a vertical-friendly high-res food image so it works for both Blogger and 2:3 Pinterest pins."""
+    """Generates a food image and saves it locally in the repo for jsDelivr CDN hosting."""
     os.makedirs("images", exist_ok=True)
     timestamp = int(time.time())
     filename = f"{slug[:40]}-{timestamp}.jpg"
@@ -163,11 +189,10 @@ def load_font(size, bold=True):
 
 
 def render_pinterest_pin(bg_path, output_path, headline, subtitle, variant=1):
-    """Creates a 1000x1500 Pinterest Pin matching the dark-top gradient + white headline + peach subtitle + dark domain footer style."""
+    """Creates a 1000x1500 Pinterest Pin with top gradient, bold headline, peach subtitle, and domain footer."""
     W, H = 1000, 1500
     base = Image.open(bg_path).convert("RGB")
 
-    # Slight crop/color variation between Pin 1 and Pin 2
     if variant == 1:
         pin = ImageOps.fit(base, (W, H), method=Image.Resampling.LANCZOS, centering=(0.5, 0.55))
     else:
@@ -180,13 +205,13 @@ def render_pinterest_pin(bg_path, output_path, headline, subtitle, variant=1):
     overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
 
-    # 1. Top dark gradient vignette (for crisp white & peach text readability)
+    # Top dark gradient vignette
     gradient_height = 680
     for y in range(gradient_height):
         alpha = int(215 * ((1 - (y / gradient_height)) ** 1.45))
         draw.line([(0, y), (W, y)], fill=(15, 12, 10, alpha))
 
-    # 2. Bottom dark footer bar + orange accent line
+    # Bottom dark footer bar + orange accent line
     footer_top = 1365
     draw.rectangle([(0, footer_top), (W, H)], fill=(26, 24, 23, 248))
     draw.line([(70, footer_top + 18), (W - 70, footer_top + 18)], fill=(230, 126, 34, 255), width=4)
@@ -194,7 +219,7 @@ def render_pinterest_pin(bg_path, output_path, headline, subtitle, variant=1):
     pin = Image.alpha_composite(pin.convert("RGBA"), overlay)
     draw = ImageDraw.Draw(pin)
 
-    # 3. Bold White Uppercase Headline
+    # Bold White Uppercase Headline
     title_font = load_font(96, bold=True)
     wrapped_lines = textwrap.wrap(headline.upper(), width=14)[:3]
     current_y = 95
@@ -207,7 +232,7 @@ def render_pinterest_pin(bg_path, output_path, headline, subtitle, variant=1):
         draw.text((x, current_y), line, font=title_font, fill=(255, 255, 255, 255))
         current_y += text_h + 22
 
-    # 4. Warm Peach/Cream Subtitle right below headline
+    # Warm Peach/Cream Subtitle right below headline
     sub_font = load_font(42, bold=False)
     sub_lines = textwrap.wrap(subtitle, width=32)[:2]
     current_y += 12
@@ -220,7 +245,7 @@ def render_pinterest_pin(bg_path, output_path, headline, subtitle, variant=1):
         draw.text((x, current_y), line, font=sub_font, fill=(247, 206, 168, 255))
         current_y += text_h + 12
 
-    # 5. Website domain in bottom footer
+    # Website domain in bottom footer
     domain_font = load_font(34, bold=False)
     d_bbox = draw.textbbox((0, 0), SITE_DOMAIN, font=domain_font)
     d_w = d_bbox[2] - d_bbox[0]
@@ -260,6 +285,7 @@ def send_pins_to_telegram(pin1_path, pin2_path, post_url, recipe):
 
 
 def main():
+    print("Fetching Blogger posts and Google Trends...", flush=True)
     service = get_blogger_service()
     existing_posts = get_existing_posts(service)
     trends = get_google_trends_context()
@@ -294,14 +320,13 @@ def main():
     post_url = published.get("url")
     print(f"Published to Blogger: {post_url}", flush=True)
 
-    # Generate 2 Pinterest pins (stored temporarily, not pushed to public repo)
     os.makedirs("pins", exist_ok=True)
     pin1_path = os.path.join("pins", f"{clean_slug}-pin1.jpg")
     pin2_path = os.path.join("pins", f"{clean_slug}-pin2.jpg")
 
     render_pinterest_pin(local_image_path, pin1_path, recipe["pin1_headline"], recipe["pin1_subtitle"], variant=1)
     render_pinterest_pin(local_image_path, pin2_path, recipe["pin2_headline"], recipe["pin2_subtitle"], variant=2)
-    print("Generated 2 Pinterest pins locally.", flush=True)
+    print("Generated 2 Pinterest pins.", flush=True)
 
     send_pins_to_telegram(pin1_path, pin2_path, post_url, recipe)
 
