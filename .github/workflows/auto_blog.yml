@@ -2,11 +2,11 @@ name: Auto Publish 3 Air Fryer Recipes Daily
 
 on:
   schedule:
-    - cron: '0 6,14,22 * * *'   # Runs 3 times a day (every 8 hours)
-  workflow_dispatch:             # Allows you to click "Run workflow" manually to test
+    - cron: '0 6,14,22 * * *'
+  workflow_dispatch:
 
 permissions:
-  contents: write                # Needed to save generated recipe images to the repo
+  contents: write
 
 jobs:
   publish-recipe:
@@ -21,16 +21,21 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install dependencies
-        run: pip install -r requirements.txt
+      - name: Install system fonts & Python dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y fonts-dejavu-core fonts-liberation
+          pip install -r requirements.txt
 
-      - name: Generate and Publish Recipe
+      - name: Generate, Publish Recipe & Send 2 Pins to Telegram
         env:
+          PYTHONUNBUFFERED: "1"
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           BLOG_ID: ${{ secrets.BLOG_ID }}
           BLOGGER_CLIENT_ID: ${{ secrets.BLOGGER_CLIENT_ID }}
           BLOGGER_CLIENT_SECRET: ${{ secrets.BLOGGER_CLIENT_SECRET }}
           BLOGGER_REFRESH_TOKEN: ${{ secrets.BLOGGER_REFRESH_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python bot.py
 
       - name: Commit generated recipe image to repository
