@@ -1,6 +1,7 @@
 import datetime
 import json
 import os
+import random
 import re
 import textwrap
 import time
@@ -29,6 +30,13 @@ ALLOWED_LABELS = [
 SITE_DOMAIN = "airfryerhaven.blogspot.com"
 GITHUB_REPO = os.environ.get("GITHUB_REPOSITORY")
 BLOG_ID = os.environ["BLOG_ID"]
+
+# Primary model first, followed by fallback models if the primary stays overloaded
+GEMINI_MODELS = [
+    os.environ.get("GEMINI_MODEL", "gemini-3.8-flash"),
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+]
 
 
 class RecipePost(BaseModel):
@@ -118,36 +126,45 @@ def generate_recipe_data(existing_posts, trends):
        - External Backlinks: Naturally embed 1 to 2 `<a href="..." target="_blank" rel="noopener noreferrer">` links to authoritative sources (such as `https://www.fsis.usda.gov/food-safety/safe-food-handling-and-preparation/food-safety-basics/safe-temperature-charts` or `https://fdc.nal.usda.gov/`).
     """
 
-    max_attempts = 5
-    for attempt in range(1, max_attempts + 1):
-        try:
-            response = client.models.generate_content(
-                model="gemini-3.8-flash",
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=RecipePost,
-                    temperature=0.7,
-                ),
-            )
-            return json.loads(response.text)
-        except Exception as e:
-            err_str = str(e)
-            is_transient = (
-                "503" in err_str
-                or "UNAVAILABLE" in err_str
-                or "429" in err_str
-                or "RESOURCE_EXHAUSTED" in err_str
-            )
-            if is_transient and attempt < max_attempts:
-                wait_seconds = 5 * (2 ** (attempt - 1))  # 5s, 10s, 20s, 40s
-                print(
-                    f"Gemini busy ({err_str[:80]}). Retrying in {wait_seconds}s (attempt {attempt}/{max_attempts})...",
-                    flush=True,
+    models_to_try = list(dict.fromkeys(GEMINI_MODELS))
+    last_error = None
+
+    for model_name in models_to_try:
+        max_attempts = 4
+        for attempt in range(1, max_attempts + 1):
+            try:
+                print(f"Calling {model_name} (attempt {attempt}/{max_attempts})...", flush=True)
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=RecipePost,
+                        temperature=0.7,
+                    ),
                 )
-                time.sleep(wait_seconds)
-            else:
-                raise
+                return json.loads(response.text)
+            except Exception as e:
+                last_error = e
+                err_str = str(e)
+                is_transient = (
+                    "503" in err_str
+                    or "UNAVAILABLE" in err_str
+                    or "429" in err_str
+                    or "RESOURCE_EXHAUSTED" in err_str
+                )
+                if is_transient and attempt < max_attempts:
+                    wait_seconds = (6 * (2 ** (attempt - 1))) + random.uniform(0.5, 3.0)
+                    print(
+                        f"{model_name} overloaded ({err_str[:80]}). Waiting {wait_seconds:.1f}s before retry...",
+                        flush=True,
+                    )
+                    time.sleep(wait_seconds)
+                else:
+                    print(f"Moving past {model_name} due to error: {err_str[:120]}", flush=True)
+                    break
+
+    raise RuntimeError(f"All Gemini models failed after retries. Last error: {last_error}")
 
 
 def generate_and_save_image(image_prompt, slug):
