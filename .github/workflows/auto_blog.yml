@@ -2,9 +2,10 @@ name: Auto Publish 3 Air Fryer Recipes Daily
 
 on:
   schedule:
-    - cron: '0 6,14,22 * * *'
+    - cron: '30 4 * * *'    # 04:30 UTC (low global peak)
+    - cron: '15 10 * * *'   # 10:15 UTC (low global peak)
+    - cron: '45 16 * * *'   # 16:45 UTC (low global peak)
   workflow_dispatch:
-
 permissions:
   contents: write
 
