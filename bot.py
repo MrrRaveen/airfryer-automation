@@ -29,11 +29,11 @@ ALLOWED_LABELS = [
 
 SITE_DOMAIN = "airfryerhaven.blogspot.com"
 GITHUB_REPO = os.environ.get("GITHUB_REPOSITORY")
-BLOG_ID = os.environ["BLOG_ID"]
+BLOG_ID = os.environ["BLOG_ID"].strip()
 
 # Primary model first, followed by fallback models if the primary stays overloaded
 GEMINI_MODELS = [
-    os.environ.get("GEMINI_MODEL", "gemini-3.8-flash"),
+    os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip(),
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
 ]
@@ -56,10 +56,10 @@ class RecipePost(BaseModel):
 def get_blogger_service():
     creds = Credentials(
         token=None,
-        refresh_token=os.environ["BLOGGER_REFRESH_TOKEN"],
+        refresh_token=os.environ["BLOGGER_REFRESH_TOKEN"].strip(),
         token_uri="https://oauth2.googleapis.com/token",
-        client_id=os.environ["BLOGGER_CLIENT_ID"],
-        client_secret=os.environ["BLOGGER_CLIENT_SECRET"],
+        client_id=os.environ["BLOGGER_CLIENT_ID"].strip(),
+        client_secret=os.environ["BLOGGER_CLIENT_SECRET"].strip(),
         scopes=["https://www.googleapis.com/auth/blogger"],
     )
     return build("blogger", "v3", credentials=creds)
@@ -90,7 +90,7 @@ def get_google_trends_context():
 
 
 def generate_recipe_data(existing_posts, trends):
-    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"].strip())
 
     existing_titles = [p["title"] for p in existing_posts] if existing_posts else ["None yet"]
     internal_links_list = (
@@ -272,11 +272,20 @@ def render_pinterest_pin(bg_path, output_path, headline, subtitle, variant=1):
 
 
 def send_pins_to_telegram(pin1_path, pin2_path, post_url, recipe):
-    token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+
     if not token or not chat_id:
-        print("Telegram credentials missing; skipping Telegram delivery.", flush=True)
+        print(
+            f"Telegram credentials missing (token_set={bool(token)}, chat_id_set={bool(chat_id)}). Skipping delivery.",
+            flush=True,
+        )
         return
+
+    for path in (pin1_path, pin2_path):
+        if not os.path.exists(path) or os.path.getsize(path) == 0:
+            print(f"Telegram error: Pin file missing or empty at {path}", flush=True)
+            return
 
     caption = (
         f"New Air Fryer Post Published!\n\n"
@@ -284,21 +293,38 @@ def send_pins_to_telegram(pin1_path, pin2_path, post_url, recipe):
         f"Pin 1 Title: {recipe['pin1_headline']} - {recipe['pin1_subtitle']}\n"
         f"Pin 2 Title: {recipe['pin2_headline']} - {recipe['pin2_subtitle']}\n\n"
         f"Pinterest Description:\n{recipe['pinterest_description']}"
-    )
+    )[:1024]
 
     api_url = f"https://api.telegram.org/bot{token}/sendMediaGroup"
     media = [
-        {"type": "photo", "media": "attach://pin1", "caption": caption[:1024]},
+        {"type": "photo", "media": "attach://pin1", "caption": caption},
         {"type": "photo", "media": "attach://pin2"},
     ]
-    with open(pin1_path, "rb") as f1, open(pin2_path, "rb") as f2:
-        resp = requests.post(
-            api_url,
-            data={"chat_id": chat_id, "media": json.dumps(media)},
-            files={"pin1": f1, "pin2": f2},
-            timeout=30,
+
+    try:
+        print(
+            f"Sending 2 pins to Telegram chat_id='{chat_id}' "
+            f"(sizes: {os.path.getsize(pin1_path)}B, {os.path.getsize(pin2_path)}B)...",
+            flush=True,
         )
-    print(f"Telegram delivery status: {resp.status_code}", flush=True)
+        with open(pin1_path, "rb") as f1, open(pin2_path, "rb") as f2:
+            resp = requests.post(
+                api_url,
+                data={"chat_id": chat_id, "media": json.dumps(media)},
+                files={
+                    "pin1": ("pin1.jpg", f1, "image/jpeg"),
+                    "pin2": ("pin2.jpg", f2, "image/jpeg"),
+                },
+                timeout=30,
+            )
+
+        print(f"Telegram delivery status: {resp.status_code}", flush=True)
+        if resp.status_code != 200:
+            print(f"Telegram API error response: {resp.text}", flush=True)
+        else:
+            print("Telegram delivery succeeded: both pins sent!", flush=True)
+    except requests.RequestException as e:
+        print(f"Telegram network/request exception: {e}", flush=True)
 
 
 def main():
