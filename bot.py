@@ -31,11 +31,10 @@ SITE_DOMAIN = "airfryerhaven.blogspot.com"
 GITHUB_REPO = os.environ.get("GITHUB_REPOSITORY")
 BLOG_ID = os.environ["BLOG_ID"].strip()
 
-# Primary model first, followed by fallback models if the primary stays overloaded
+# Primary model first, followed by recommended fallback model
 GEMINI_MODELS = [
     os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip(),
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
+    "gemini-3.5-flash-lite",
 ]
 
 
