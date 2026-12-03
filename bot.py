@@ -1,4 +1,5 @@
 import datetime
+import io
 import json
 import os
 import random
@@ -15,7 +16,6 @@ from googleapiclient.discovery import build
 from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps
 from pydantic import BaseModel, Field
 
-# Strictly matched to your website categories (Title Case)
 ALLOWED_LABELS = [
     "Appetizer",
     "Beverages",
@@ -31,10 +31,14 @@ SITE_DOMAIN = "airfryerhaven.blogspot.com"
 GITHUB_REPO = os.environ.get("GITHUB_REPOSITORY")
 BLOG_ID = os.environ["BLOG_ID"].strip()
 
-# Primary model first, followed by recommended fallback model
 GEMINI_MODELS = [
     os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip(),
     "gemini-3.5-flash-lite",
+]
+
+GROQ_MODELS = [
+    os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b").strip(),
+    "openai/gpt-oss-20b",
 ]
 
 
@@ -42,12 +46,12 @@ class RecipePost(BaseModel):
     title: str = Field(description="Catchy, SEO-optimized Air Fryer recipe title")
     slug: str = Field(description="URL-friendly lowercase hyphenated slug")
     label: str = Field(description=f"Must be EXACTLY ONE from: {', '.join(ALLOWED_LABELS)}")
-    image_prompt: str = Field(description="Detailed food photography prompt for the finished dish, 4k, natural lighting, appetizing, no text")
+    image_prompt: str = Field(description="Detailed food photography prompt for the finished dish, natural daylight, rustic wood table, plated with garnish/dip, no text, no watermark")
     meta_description: str = Field(description="150-character SEO meta description")
     pin1_headline: str = Field(description="Pin 1 bold uppercase headline, 2 to 4 short words, e.g. CRISPY AIR FRYER")
     pin1_subtitle: str = Field(description="Pin 1 short subtitle, 3 to 6 words, e.g. Chicken Drumsticks in 30 Mins")
-    pin2_headline: str = Field(description="Pin 2 bold uppercase curiosity/benefit headline, 2 to 4 short words, e.g. EASY AIR FRYER")
-    pin2_subtitle: str = Field(description="Pin 2 short benefit subtitle, 3 to 6 words, e.g. Quick Dinner & Crispy Snack")
+    pin2_headline: str = Field(description="Pin 2 script/bold title, 2 to 4 words, e.g. Juicy & Crispy")
+    pin2_subtitle: str = Field(description="Pin 2 short subtitle, 2 to 4 words, e.g. Air Fryer Recipe")
     pinterest_description: str = Field(description="SEO-rich Pinterest pin description with 4-5 relevant hashtags")
     html_content: str = Field(description="Full, rich, structured HTML article (without the top hero image)")
 
@@ -65,7 +69,6 @@ def get_blogger_service():
 
 
 def get_existing_posts(service):
-    """Fetches recent posts to prevent duplicates and provide internal backlinks."""
     try:
         res = service.posts().list(blogId=BLOG_ID, maxResults=30, fetchBodies=False).execute()
         items = res.get("items", [])
@@ -76,7 +79,6 @@ def get_existing_posts(service):
 
 
 def get_google_trends_context():
-    """Fetches live daily trends from Google Trends RSS to inspire timely recipe angles."""
     trends = []
     for geo in ["US", "GB"]:
         try:
@@ -88,18 +90,16 @@ def get_google_trends_context():
     return list(dict.fromkeys(trends))[:20]
 
 
-def generate_recipe_data(existing_posts, trends):
-    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"].strip())
-
+def build_recipe_prompt(existing_posts, trends):
     existing_titles = [p["title"] for p in existing_posts] if existing_posts else ["None yet"]
     internal_links_list = (
-        "\n".join([f"- {p['title']}: {p['url']}" for p in existing_posts[:15]])
+        "\n".join([f"- {p['title']}: {p['url']}" for p in existing_posts[:12]])
         if existing_posts
         else "No existing posts yet."
     )
     current_month = datetime.datetime.now(datetime.timezone.utc).strftime("%B %Y")
 
-    prompt = f"""
+    return f"""
     You are an expert food blogger, Pinterest marketer, and SEO specialist running an Air Fryer recipe website ({SITE_DOMAIN}).
     Current Date: {current_month}
     Current Google Trends Topics: {', '.join(trends)}
@@ -108,7 +108,7 @@ def generate_recipe_data(existing_posts, trends):
     1. Pick a high-search-demand, popular Air Fryer recipe idea right now.
     2. DO NOT duplicate any of these already-published recipes: {', '.join(existing_titles)}.
     3. Choose ONLY ONE category label from this exact list: {ALLOWED_LABELS}. Make sure the recipe genuinely fits that category.
-    4. Also generate punchy, short text overlays for 2 Pinterest pins (`pin1_headline`, `pin1_subtitle`, `pin2_headline`, `pin2_subtitle`) and an SEO `pinterest_description`.
+    4. Generate punchy text overlays for 2 Pinterest pins (`pin1_headline`, `pin1_subtitle`, `pin2_headline`, `pin2_subtitle`) and an SEO `pinterest_description`.
     5. Write a comprehensive, easy-to-understand, SEO-optimized HTML blog post (`html_content`).
        - Use clean semantic HTML (`<p>`, `<h2>`, `<h3>`, `<ul>`, `<ol>`, `<table>`, `<strong>`). Do NOT include `<html>`, `<head>`, `<body>`, or `<h1>` tags.
        - Include:
@@ -125,14 +125,26 @@ def generate_recipe_data(existing_posts, trends):
        - External Backlinks: Naturally embed 1 to 2 `<a href="..." target="_blank" rel="noopener noreferrer">` links to authoritative sources (such as `https://www.fsis.usda.gov/food-safety/safe-food-handling-and-preparation/food-safety-basics/safe-temperature-charts` or `https://fdc.nal.usda.gov/`).
     """
 
-    models_to_try = list(dict.fromkeys(GEMINI_MODELS))
+
+def normalize_recipe_dict(data):
+    validated = RecipePost.model_validate(data)
+    return validated.model_dump()
+
+
+def generate_with_gemini(prompt):
+    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not gemini_key:
+        raise RuntimeError("GEMINI_API_KEY not set.")
+
+    client = genai.Client(api_key=gemini_key)
+    models_to_try = list(dict.fromkeys([m for m in GEMINI_MODELS if m]))
     last_error = None
 
     for model_name in models_to_try:
-        max_attempts = 4
+        max_attempts = 2
         for attempt in range(1, max_attempts + 1):
             try:
-                print(f"Calling {model_name} (attempt {attempt}/{max_attempts})...", flush=True)
+                print(f"Calling Gemini {model_name} (attempt {attempt}/{max_attempts})...", flush=True)
                 response = client.models.generate_content(
                     model=model_name,
                     contents=prompt,
@@ -142,7 +154,7 @@ def generate_recipe_data(existing_posts, trends):
                         temperature=0.7,
                     ),
                 )
-                return json.loads(response.text)
+                return normalize_recipe_dict(json.loads(response.text))
             except Exception as e:
                 last_error = e
                 err_str = str(e)
@@ -153,44 +165,177 @@ def generate_recipe_data(existing_posts, trends):
                     or "RESOURCE_EXHAUSTED" in err_str
                 )
                 if is_transient and attempt < max_attempts:
-                    wait_seconds = (6 * (2 ** (attempt - 1))) + random.uniform(0.5, 3.0)
+                    wait_seconds = 4 + random.uniform(0.5, 2.0)
                     print(
-                        f"{model_name} overloaded ({err_str[:80]}). Waiting {wait_seconds:.1f}s before retry...",
+                        f"Gemini {model_name} busy ({err_str[:80]}). Retrying in {wait_seconds:.1f}s...",
                         flush=True,
                     )
                     time.sleep(wait_seconds)
                 else:
-                    print(f"Moving past {model_name} due to error: {err_str[:120]}", flush=True)
+                    print(f"Gemini {model_name} failed ({err_str[:120]}). Trying next model...", flush=True)
                     break
 
-    raise RuntimeError(f"All Gemini models failed after retries. Last error: {last_error}")
+    raise RuntimeError(f"Gemini failed: {last_error}")
 
 
-def generate_and_save_image(image_prompt, slug):
-    """Generates a food image and saves it locally in the repo for jsDelivr CDN hosting."""
+def generate_with_groq(prompt):
+    groq_key = os.environ.get("GROQ_API_KEY", "").strip()
+    if not groq_key:
+        raise RuntimeError("GROQ_API_KEY not set.")
+
+    schema_hint = {
+        "title": "string",
+        "slug": "string",
+        "label": f"one of {ALLOWED_LABELS}",
+        "image_prompt": "string",
+        "meta_description": "string",
+        "pin1_headline": "string",
+        "pin1_subtitle": "string",
+        "pin2_headline": "string",
+        "pin2_subtitle": "string",
+        "pinterest_description": "string",
+        "html_content": "string",
+    }
+
+    models_to_try = list(dict.fromkeys([m for m in GROQ_MODELS if m]))
+    last_error = None
+
+    for model_name in models_to_try:
+        max_attempts = 3
+        for attempt in range(1, max_attempts + 1):
+            try:
+                print(f"Calling Groq {model_name} (attempt {attempt}/{max_attempts})...", flush=True)
+                resp = requests.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {groq_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": model_name,
+                        "temperature": 0.7,
+                        "max_tokens": 4096,
+                        "response_format": {"type": "json_object"},
+                        "messages": [
+                            {
+                                "role": "system",
+                                "content": (
+                                    "You return strictly valid JSON matching this structure: "
+                                    + json.dumps(schema_hint)
+                                ),
+                            },
+                            {"role": "user", "content": prompt},
+                        ],
+                    },
+                    timeout=60,
+                )
+                if resp.status_code != 200:
+                    raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+
+                content = resp.json()["choices"][0]["message"]["content"]
+                return normalize_recipe_dict(json.loads(content))
+            except Exception as e:
+                last_error = e
+                err_str = str(e)
+                is_transient = (
+                    "429" in err_str
+                    or "503" in err_str
+                    or "500" in err_str
+                    or "rate_limit" in err_str.lower()
+                )
+                if is_transient and attempt < max_attempts:
+                    wait_seconds = (4 * (2 ** (attempt - 1))) + random.uniform(0.5, 2.5)
+                    print(
+                        f"Groq {model_name} rate-limited/busy ({err_str[:80]}). Retrying in {wait_seconds:.1f}s...",
+                        flush=True,
+                    )
+                    time.sleep(wait_seconds)
+                else:
+                    print(f"Groq {model_name} failed ({err_str[:120]}). Trying next option...", flush=True)
+                    break
+
+    raise RuntimeError(f"Groq failed: {last_error}")
+
+
+def generate_recipe_data(existing_posts, trends):
+    prompt = build_recipe_prompt(existing_posts, trends)
+    errors = []
+
+    for provider_name, fn in [("Gemini", generate_with_gemini), ("Groq", generate_with_groq)]:
+        try:
+            return fn(prompt)
+        except Exception as e:
+            print(f"{provider_name} provider error: {e}", flush=True)
+            errors.append(f"{provider_name}: {e}")
+
+    raise RuntimeError("All AI providers failed: " + " | ".join(errors))
+
+
+def strip_bottom_watermark_bar(img):
+    """Trims any bottom banner/watermark strip if present and fits cleanly to 1200x800 landscape."""
+    w, h = img.size
+    # Trim bottom 6% if image is unusually tall or has a bottom bar
+    if h > int(w * 0.85):
+        img = img.crop((0, 0, w, int(h * 0.90)))
+    return ImageOps.fit(img.convert("RGB"), (1200, 800), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+
+
+def fetch_clean_image_bytes(prompt_text, width, height, seed):
+    """Fetches a clean image without watermarks."""
+    encoded_prompt = urllib.parse.quote(prompt_text)
+    endpoints = [
+        f"https://image.pollinations.ai/prompt/{encoded_prompt}?width={width}&height={height}&nologo=true&nofeed=true&seed={seed}",
+        f"https://pollinations.ai/p/{encoded_prompt}?width={width}&height={height}&nologo=true&seed={seed}",
+    ]
+
+    for url in endpoints:
+        for attempt in range(2):
+            try:
+                resp = requests.get(url, timeout=45, headers={"User-Agent": "Mozilla/5.0"})
+                if resp.status_code == 200 and len(resp.content) > 15000:
+                    img = Image.open(io.BytesIO(resp.content)).convert("RGB")
+                    # Basic check: reject images with huge solid white/black placeholder blocks
+                    small = img.resize((40, 40))
+                    extrema = small.getextrema()
+                    if all(lo < 245 for lo, _ in extrema):
+                        return img
+            except Exception as e:
+                print(f"Image fetch attempt failed ({url[:45]}...): {e}", flush=True)
+                time.sleep(2)
+
+    raise RuntimeError("Could not fetch clean recipe image.")
+
+
+def generate_and_save_recipe_images(image_prompt, slug):
+    """Creates a clean 1200x800 horizontal Blogger image plus a vertical companion shot for pins."""
     os.makedirs("images", exist_ok=True)
     timestamp = int(time.time())
-    filename = f"{slug[:40]}-{timestamp}.jpg"
-    filepath = os.path.join("images", filename)
+    hero_filename = f"{slug[:40]}-{timestamp}.jpg"
+    hero_path = os.path.join("images", hero_filename)
 
-    encoded_prompt = urllib.parse.quote(
-        f"{image_prompt}, vertical food photography, dish centered in lower two thirds, clean dark moody space at top, editorial lighting, appetizing"
+    photo_style = (
+        f"{image_prompt}, editorial food photography, soft natural daylight from left window, "
+        f"rustic dark wood table, ceramic plate with small dipping bowl and fresh herbs, "
+        f"crisp golden texture, shallow depth of field, high resolution, clean photo, no text, no logo, no watermark"
     )
-    url = f"https://image.pollinations.ai/prompt/{encoded_prompt}?width=1000&height=1250&nologo=true&seed={timestamp}"
 
-    for attempt in range(3):
-        try:
-            resp = requests.get(url, timeout=45)
-            if resp.status_code == 200 and len(resp.content) > 10000:
-                with open(filepath, "wb") as f:
-                    f.write(resp.content)
-                cdn_url = f"https://cdn.jsdelivr.net/gh/{GITHUB_REPO}@main/images/{filename}"
-                return cdn_url, filepath
-        except Exception as e:
-            print(f"Image attempt {attempt + 1} failed: {e}", flush=True)
-            time.sleep(3)
+    raw_landscape = fetch_clean_image_bytes(photo_style, 1200, 800, timestamp)
+    hero_img = strip_bottom_watermark_bar(raw_landscape)
+    hero_img.save(hero_path, "JPEG", quality=93)
 
-    raise RuntimeError("Failed to generate recipe image after 3 attempts.")
+    # Also generate a vertical companion image (1000x1250) so Pin 2's collage has two distinct angles
+    detail_style = (
+        f"{image_prompt}, close-up plated portion on rustic wooden board with fork or spoon, "
+        f"bright natural window light, fresh herb garnish, appetizing food photography, no text, no logo, no watermark"
+    )
+    try:
+        raw_detail = fetch_clean_image_bytes(detail_style, 1000, 1250, timestamp + 7)
+        detail_img = strip_bottom_watermark_bar(raw_detail)
+    except Exception:
+        detail_img = hero_img.copy()
+
+    cdn_url = f"https://cdn.jsdelivr.net/gh/{GITHUB_REPO}@main/images/{hero_filename}"
+    return cdn_url, hero_path, detail_img
 
 
 def load_font(size, bold=True):
@@ -204,30 +349,20 @@ def load_font(size, bold=True):
     return ImageFont.load_default()
 
 
-def render_pinterest_pin(bg_path, output_path, headline, subtitle, variant=1):
-    """Creates a 1000x1500 Pinterest Pin with top gradient, bold headline, peach subtitle, and domain footer."""
+def render_pin1_hero_style(hero_path, output_path, headline, subtitle):
+    """Pin 1 (1000x1500): Top dark gradient, bold white uppercase headline, warm peach subtitle, orange rule, domain footer."""
     W, H = 1000, 1500
-    base = Image.open(bg_path).convert("RGB")
-
-    if variant == 1:
-        pin = ImageOps.fit(base, (W, H), method=Image.Resampling.LANCZOS, centering=(0.5, 0.55))
-    else:
-        w_orig, h_orig = base.size
-        cropped = base.crop((int(w_orig * 0.05), int(h_orig * 0.04), int(w_orig * 0.95), int(h_orig * 0.96)))
-        pin = ImageOps.fit(cropped, (W, H), method=Image.Resampling.LANCZOS, centering=(0.5, 0.45))
-        pin = ImageEnhance.Contrast(pin).enhance(1.06)
-        pin = ImageEnhance.Color(pin).enhance(1.08)
+    base = Image.open(hero_path).convert("RGB")
+    pin = ImageOps.fit(base, (W, H), method=Image.Resampling.LANCZOS, centering=(0.5, 0.55))
 
     overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
 
-    # Top dark gradient vignette
     gradient_height = 680
     for y in range(gradient_height):
         alpha = int(215 * ((1 - (y / gradient_height)) ** 1.45))
         draw.line([(0, y), (W, y)], fill=(15, 12, 10, alpha))
 
-    # Bottom dark footer bar + orange accent line
     footer_top = 1365
     draw.rectangle([(0, footer_top), (W, H)], fill=(26, 24, 23, 248))
     draw.line([(70, footer_top + 18), (W - 70, footer_top + 18)], fill=(230, 126, 34, 255), width=4)
@@ -235,20 +370,18 @@ def render_pinterest_pin(bg_path, output_path, headline, subtitle, variant=1):
     pin = Image.alpha_composite(pin.convert("RGBA"), overlay)
     draw = ImageDraw.Draw(pin)
 
-    # Bold White Uppercase Headline
-    title_font = load_font(96, bold=True)
+    title_font = load_font(92, bold=True)
     wrapped_lines = textwrap.wrap(headline.upper(), width=14)[:3]
-    current_y = 95
+    current_y = 90
     for line in wrapped_lines:
         bbox = draw.textbbox((0, 0), line, font=title_font)
         text_w = bbox[2] - bbox[0]
         text_h = bbox[3] - bbox[1]
         x = (W - text_w) // 2
-        draw.text((x + 3, current_y + 4), line, font=title_font, fill=(0, 0, 0, 150))
+        draw.text((x + 3, current_y + 4), line, font=title_font, fill=(0, 0, 0, 160))
         draw.text((x, current_y), line, font=title_font, fill=(255, 255, 255, 255))
-        current_y += text_h + 22
+        current_y += text_h + 20
 
-    # Warm Peach/Cream Subtitle right below headline
     sub_font = load_font(42, bold=False)
     sub_lines = textwrap.wrap(subtitle, width=32)[:2]
     current_y += 12
@@ -261,11 +394,86 @@ def render_pinterest_pin(bg_path, output_path, headline, subtitle, variant=1):
         draw.text((x, current_y), line, font=sub_font, fill=(247, 206, 168, 255))
         current_y += text_h + 12
 
-    # Website domain in bottom footer
     domain_font = load_font(34, bold=False)
     d_bbox = draw.textbbox((0, 0), SITE_DOMAIN, font=domain_font)
     d_w = d_bbox[2] - d_bbox[0]
     draw.text(((W - d_w) // 2, footer_top + 48), SITE_DOMAIN, font=domain_font, fill=(245, 245, 245, 255))
+
+    pin.convert("RGB").save(output_path, "JPEG", quality=92)
+
+
+def render_pin2_collage_style(hero_path, detail_img, output_path, headline, subtitle):
+    """Pin 2 (1000x1500): Two-photo split collage with cream center banner, pill domain badge, and dark bottom bar."""
+    W, H = 1000, 1500
+    pin = Image.new("RGB", (W, H), (247, 243, 237))
+    draw = ImageDraw.Draw(pin)
+
+    hero_base = Image.open(hero_path).convert("RGB")
+    top_photo = ImageOps.fit(hero_base, (W, 540), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+    bottom_photo = ImageOps.fit(detail_img.convert("RGB"), (W, 535), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+
+    pin.paste(top_photo, (0, 0))
+
+    # Cream center band (y=540 to y=890)
+    banner_top, banner_bottom = 540, 890
+    draw.rectangle([(0, banner_top), (W, banner_bottom)], fill=(247, 243, 237))
+
+    main_font = load_font(62, bold=True)
+    main_lines = textwrap.wrap(headline, width=22)[:2]
+    y_cursor = banner_top + 28
+    for line in main_lines:
+        bbox = draw.textbbox((0, 0), line, font=main_font)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        draw.text(((W - tw) // 2, y_cursor), line, font=main_font, fill=(32, 52, 74))
+        y_cursor += th + 8
+
+    # Dotted divider line
+    dot_y = y_cursor + 12
+    for x in range(220, W - 220, 18):
+        draw.ellipse([(x, dot_y), (x + 6, dot_y + 6)], fill=(195, 175, 145))
+
+    sub_font = load_font(46, bold=True)
+    sub_lines = textwrap.wrap(subtitle, width=28)[:1]
+    y_cursor = dot_y + 22
+    for line in sub_lines:
+        bbox = draw.textbbox((0, 0), line, font=sub_font)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        draw.text(((W - tw) // 2, y_cursor), line, font=sub_font, fill=(32, 52, 74))
+        y_cursor += th + 10
+
+    # White pill badge for domain
+    pill_font = load_font(30, bold=True)
+    p_bbox = draw.textbbox((0, 0), SITE_DOMAIN, font=pill_font)
+    pw = p_bbox[2] - p_bbox[0]
+    ph = p_bbox[3] - p_bbox[1]
+    pill_w = pw + 56
+    pill_h = ph + 24
+    pill_x1 = (W - pill_w) // 2
+    pill_y1 = banner_bottom - pill_h - 14
+    draw.rounded_rectangle(
+        [(pill_x1, pill_y1), (pill_x1 + pill_w, pill_y1 + pill_h)],
+        radius=pill_h // 2,
+        fill=(255, 255, 255),
+    )
+    draw.text(
+        ((W - pw) // 2, pill_y1 + (pill_h - ph) // 2 - 3),
+        SITE_DOMAIN,
+        font=pill_font,
+        fill=(32, 52, 74),
+    )
+
+    pin.paste(bottom_photo, (0, banner_bottom))
+
+    # Bottom dark footer strip (y=1425 to 1500)
+    footer_y = 1425
+    draw.rectangle([(0, footer_y), (W, H)], fill=(38, 58, 79))
+    tagline = "Bringing Delicious Recipes to Your Kitchen"
+    tag_font = load_font(32, bold=False)
+    t_bbox = draw.textbbox((0, 0), tagline, font=tag_font)
+    t_w = t_bbox[2] - t_bbox[0]
+    draw.text(((W - t_w) // 2, footer_y + 20), tagline, font=tag_font, fill=(255, 255, 255))
 
     pin.convert("RGB").save(output_path, "JPEG", quality=92)
 
@@ -340,12 +548,12 @@ def main():
         chosen_label = "Appetizer"
 
     clean_slug = re.sub(r"[^a-z0-9-]", "", recipe["slug"].lower()) or "air-fryer-recipe"
-    print(f"Generating recipe image for: {recipe['title']} [{chosen_label}]", flush=True)
-    image_url, local_image_path = generate_and_save_image(recipe["image_prompt"], clean_slug)
+    print(f"Generating horizontal recipe image for: {recipe['title']} [{chosen_label}]", flush=True)
+    image_url, local_hero_path, detail_img = generate_and_save_recipe_images(recipe["image_prompt"], clean_slug)
 
     hero_image_html = f"""
-    <div class="separator" style="clear: both; text-align: center; margin-bottom: 20px;">
-        <img src="{image_url}" alt="{recipe['title']}" title="{recipe['title']}" style="max-width: 100%; height: auto; border-radius: 12px;" />
+    <div class="separator" style="clear: both; text-align: center; margin-bottom: 24px;">
+        <img src="{image_url}" alt="{recipe['title']}" title="{recipe['title']}" style="width: 100%; max-width: 800px; height: auto; aspect-ratio: 3 / 2; object-fit: cover; border-radius: 10px;" />
     </div>
     """
     full_html = hero_image_html + "\n" + recipe["html_content"]
@@ -366,8 +574,8 @@ def main():
     pin1_path = os.path.join("pins", f"{clean_slug}-pin1.jpg")
     pin2_path = os.path.join("pins", f"{clean_slug}-pin2.jpg")
 
-    render_pinterest_pin(local_image_path, pin1_path, recipe["pin1_headline"], recipe["pin1_subtitle"], variant=1)
-    render_pinterest_pin(local_image_path, pin2_path, recipe["pin2_headline"], recipe["pin2_subtitle"], variant=2)
+    render_pin1_hero_style(local_hero_path, pin1_path, recipe["pin1_headline"], recipe["pin1_subtitle"])
+    render_pin2_collage_style(local_hero_path, detail_img, pin2_path, recipe["pin2_headline"], recipe["pin2_subtitle"])
     print("Generated 2 Pinterest pins.", flush=True)
 
     send_pins_to_telegram(pin1_path, pin2_path, post_url, recipe)
