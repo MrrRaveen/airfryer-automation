@@ -43,7 +43,6 @@ GROQ_TEXT_MODELS = [
 
 GEMINI_IMAGE_MODELS = [
     "gemini-2.5-flash-image",
-    "gemini-3.1-flash-image-preview",
 ]
 
 CLOUDFLARE_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell"
@@ -279,7 +278,7 @@ def generate_recipe_data(existing_posts, trends):
 
 
 def generate_image_with_gemini(prompt_text, aspect_ratio="3:2"):
-    """Tries gemini-2.5-flash-image and gemini-3.1-flash-image-preview (2 attempts each)."""
+    """Tries gemini-2.5-flash-image (2 attempts)."""
     gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not gemini_key:
         raise RuntimeError("GEMINI_API_KEY not set for image generation.")
@@ -317,7 +316,7 @@ def generate_image_with_gemini(prompt_text, aspect_ratio="3:2"):
     raise RuntimeError(f"All Gemini image models failed: {last_error}")
 
 
-def generate_image_with_cloudflare(prompt_text, width=1200, height=800):
+def generate_image_with_cloudflare(prompt_text):
     """Fallback watermark-free image generation using Cloudflare Workers AI."""
     account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
     api_token = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
@@ -329,9 +328,6 @@ def generate_image_with_cloudflare(prompt_text, width=1200, height=800):
         "Authorization": f"Bearer {api_token}",
         "Content-Type": "application/json",
     }
-    # Snap dimensions to multiples of 64 within Cloudflare limits
-    cf_width = min(1024, max(512, (width // 64) * 64))
-    cf_height = min(1024, max(512, (height // 64) * 64))
 
     last_error = None
     for attempt in range(1, 3):
@@ -342,8 +338,6 @@ def generate_image_with_cloudflare(prompt_text, width=1200, height=800):
                 headers=headers,
                 json={
                     "prompt": prompt_text,
-                    "width": cf_width,
-                    "height": cf_height,
                     "steps": 6,
                 },
                 timeout=60,
@@ -370,13 +364,13 @@ def generate_image_with_cloudflare(prompt_text, width=1200, height=800):
     raise RuntimeError(f"Cloudflare image generation failed: {last_error}")
 
 
-def fetch_watermark_free_image(prompt_text, aspect_ratio="3:2", width=1200, height=800):
+def fetch_watermark_free_image(prompt_text, aspect_ratio="3:2"):
     """Tries Gemini image models first (2 attempts each), then falls back to Cloudflare Workers AI."""
     try:
         return generate_image_with_gemini(prompt_text, aspect_ratio=aspect_ratio)
     except Exception as gemini_err:
         print(f"Switching to Cloudflare image fallback ({gemini_err})", flush=True)
-        return generate_image_with_cloudflare(prompt_text, width=width, height=height)
+        return generate_image_with_cloudflare(prompt_text)
 
 
 def generate_and_save_recipe_images(image_prompt, slug):
@@ -387,12 +381,12 @@ def generate_and_save_recipe_images(image_prompt, slug):
     hero_path = os.path.join("images", hero_filename)
 
     hero_prompt = (
-        f"Editorial food photography of {image_prompt}. Soft bright natural daylight coming from a window on the left, "
+        f"Horizontal landscape editorial food photography of {image_prompt}. Soft bright natural daylight coming from a window on the left, "
         f"served on a ceramic plate on a rustic wooden kitchen table with a small dipping sauce bowl, fresh herbs, and fork. "
         f"Golden crispy air-fried texture, shallow depth of field, magazine-quality DSLR photo, no text, no watermark."
     )
 
-    raw_hero = fetch_watermark_free_image(hero_prompt, aspect_ratio="3:2", width=1024, height=704)
+    raw_hero = fetch_watermark_free_image(hero_prompt, aspect_ratio="3:2")
     hero_img = ImageOps.fit(raw_hero, (1200, 800), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
     hero_img.save(hero_path, "JPEG", quality=93)
 
@@ -401,7 +395,7 @@ def generate_and_save_recipe_images(image_prompt, slug):
         f"bright natural window lighting, crispy appetizing details, DSLR macro food photography, no text, no watermark."
     )
     try:
-        raw_detail = fetch_watermark_free_image(detail_prompt, aspect_ratio="4:3", width=1024, height=768)
+        raw_detail = fetch_watermark_free_image(detail_prompt, aspect_ratio="4:3")
         detail_img = ImageOps.fit(raw_detail, (1200, 800), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
     except Exception as e:
         print(f"Companion image skipped, reusing main shot for Pin 2 collage: {e}", flush=True)
