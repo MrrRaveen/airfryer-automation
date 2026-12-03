@@ -1,3 +1,4 @@
+import base64
 import datetime
 import io
 import json
@@ -6,7 +7,6 @@ import random
 import re
 import textwrap
 import time
-import urllib.parse
 import feedparser
 import requests
 from google import genai
@@ -31,15 +31,22 @@ SITE_DOMAIN = "airfryerhaven.blogspot.com"
 GITHUB_REPO = os.environ.get("GITHUB_REPOSITORY")
 BLOG_ID = os.environ["BLOG_ID"].strip()
 
-GEMINI_MODELS = [
+GEMINI_TEXT_MODELS = [
     os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip(),
     "gemini-3.5-flash-lite",
 ]
 
-GROQ_MODELS = [
+GROQ_TEXT_MODELS = [
     os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b").strip(),
     "openai/gpt-oss-20b",
 ]
+
+GEMINI_IMAGE_MODELS = [
+    "gemini-2.5-flash-image",
+    "gemini-3.1-flash-image-preview",
+]
+
+CLOUDFLARE_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell"
 
 
 class RecipePost(BaseModel):
@@ -50,7 +57,7 @@ class RecipePost(BaseModel):
     meta_description: str = Field(description="150-character SEO meta description")
     pin1_headline: str = Field(description="Pin 1 bold uppercase headline, 2 to 4 short words, e.g. CRISPY AIR FRYER")
     pin1_subtitle: str = Field(description="Pin 1 short subtitle, 3 to 6 words, e.g. Chicken Drumsticks in 30 Mins")
-    pin2_headline: str = Field(description="Pin 2 script/bold title, 2 to 4 words, e.g. Juicy & Crispy")
+    pin2_headline: str = Field(description="Pin 2 bold title, 2 to 4 words, e.g. Juicy & Crispy")
     pin2_subtitle: str = Field(description="Pin 2 short subtitle, 2 to 4 words, e.g. Air Fryer Recipe")
     pinterest_description: str = Field(description="SEO-rich Pinterest pin description with 4-5 relevant hashtags")
     html_content: str = Field(description="Full, rich, structured HTML article (without the top hero image)")
@@ -137,7 +144,7 @@ def generate_with_gemini(prompt):
         raise RuntimeError("GEMINI_API_KEY not set.")
 
     client = genai.Client(api_key=gemini_key)
-    models_to_try = list(dict.fromkeys([m for m in GEMINI_MODELS if m]))
+    models_to_try = list(dict.fromkeys([m for m in GEMINI_TEXT_MODELS if m]))
     last_error = None
 
     for model_name in models_to_try:
@@ -197,7 +204,7 @@ def generate_with_groq(prompt):
         "html_content": "string",
     }
 
-    models_to_try = list(dict.fromkeys([m for m in GROQ_MODELS if m]))
+    models_to_try = list(dict.fromkeys([m for m in GROQ_TEXT_MODELS if m]))
     last_error = None
 
     for model_name in models_to_try:
@@ -271,67 +278,133 @@ def generate_recipe_data(existing_posts, trends):
     raise RuntimeError("All AI providers failed: " + " | ".join(errors))
 
 
-def strip_bottom_watermark_bar(img):
-    """Trims any bottom banner/watermark strip if present and fits cleanly to 1200x800 landscape."""
-    w, h = img.size
-    # Trim bottom 6% if image is unusually tall or has a bottom bar
-    if h > int(w * 0.85):
-        img = img.crop((0, 0, w, int(h * 0.90)))
-    return ImageOps.fit(img.convert("RGB"), (1200, 800), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+def generate_image_with_gemini(prompt_text, aspect_ratio="3:2"):
+    """Tries gemini-2.5-flash-image and gemini-3.1-flash-image-preview (2 attempts each)."""
+    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not gemini_key:
+        raise RuntimeError("GEMINI_API_KEY not set for image generation.")
 
+    client = genai.Client(api_key=gemini_key)
+    last_error = None
 
-def fetch_clean_image_bytes(prompt_text, width, height, seed):
-    """Fetches a clean image without watermarks."""
-    encoded_prompt = urllib.parse.quote(prompt_text)
-    endpoints = [
-        f"https://image.pollinations.ai/prompt/{encoded_prompt}?width={width}&height={height}&nologo=true&nofeed=true&seed={seed}",
-        f"https://pollinations.ai/p/{encoded_prompt}?width={width}&height={height}&nologo=true&seed={seed}",
-    ]
-
-    for url in endpoints:
-        for attempt in range(2):
+    for model_name in GEMINI_IMAGE_MODELS:
+        for attempt in range(1, 3):  # 2 attempts per model
             try:
-                resp = requests.get(url, timeout=45, headers={"User-Agent": "Mozilla/5.0"})
-                if resp.status_code == 200 and len(resp.content) > 15000:
-                    img = Image.open(io.BytesIO(resp.content)).convert("RGB")
-                    # Basic check: reject images with huge solid white/black placeholder blocks
-                    small = img.resize((40, 40))
-                    extrema = small.getextrema()
-                    if all(lo < 245 for lo, _ in extrema):
+                print(f"Generating image via {model_name} (attempt {attempt}/2)...", flush=True)
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt_text,
+                    config=types.GenerateContentConfig(
+                        response_modalities=["IMAGE"],
+                        image_config=types.ImageConfig(aspect_ratio=aspect_ratio),
+                    ),
+                )
+                for part in response.candidates[0].content.parts:
+                    if part.inline_data and part.inline_data.data:
+                        raw_bytes = part.inline_data.data
+                        if isinstance(raw_bytes, str):
+                            raw_bytes = base64.b64decode(raw_bytes)
+                        img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+                        print(f"Image generated cleanly via {model_name} ({img.size}).", flush=True)
                         return img
+                raise RuntimeError("No image bytes returned in Gemini response.")
             except Exception as e:
-                print(f"Image fetch attempt failed ({url[:45]}...): {e}", flush=True)
-                time.sleep(2)
+                last_error = e
+                print(f"{model_name} image attempt {attempt}/2 failed: {str(e)[:120]}", flush=True)
+                if attempt < 2:
+                    time.sleep(3 + random.uniform(0.5, 1.5))
 
-    raise RuntimeError("Could not fetch clean recipe image.")
+    raise RuntimeError(f"All Gemini image models failed: {last_error}")
+
+
+def generate_image_with_cloudflare(prompt_text, width=1200, height=800):
+    """Fallback watermark-free image generation using Cloudflare Workers AI."""
+    account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    api_token = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+    if not account_id or not api_token:
+        raise RuntimeError("CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN not set.")
+
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{CLOUDFLARE_IMAGE_MODEL}"
+    headers = {
+        "Authorization": f"Bearer {api_token}",
+        "Content-Type": "application/json",
+    }
+    # Snap dimensions to multiples of 64 within Cloudflare limits
+    cf_width = min(1024, max(512, (width // 64) * 64))
+    cf_height = min(1024, max(512, (height // 64) * 64))
+
+    last_error = None
+    for attempt in range(1, 3):
+        try:
+            print(f"Generating fallback image via Cloudflare {CLOUDFLARE_IMAGE_MODEL} (attempt {attempt}/2)...", flush=True)
+            resp = requests.post(
+                url,
+                headers=headers,
+                json={
+                    "prompt": prompt_text,
+                    "width": cf_width,
+                    "height": cf_height,
+                    "steps": 6,
+                },
+                timeout=60,
+            )
+            if resp.status_code != 200:
+                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+
+            content_type = resp.headers.get("Content-Type", "")
+            if "application/json" in content_type:
+                b64_img = resp.json()["result"]["image"]
+                img_bytes = base64.b64decode(b64_img)
+            else:
+                img_bytes = resp.content
+
+            img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+            print(f"Fallback image generated via Cloudflare ({img.size}).", flush=True)
+            return img
+        except Exception as e:
+            last_error = e
+            print(f"Cloudflare image attempt {attempt}/2 failed: {str(e)[:120]}", flush=True)
+            if attempt < 2:
+                time.sleep(3)
+
+    raise RuntimeError(f"Cloudflare image generation failed: {last_error}")
+
+
+def fetch_watermark_free_image(prompt_text, aspect_ratio="3:2", width=1200, height=800):
+    """Tries Gemini image models first (2 attempts each), then falls back to Cloudflare Workers AI."""
+    try:
+        return generate_image_with_gemini(prompt_text, aspect_ratio=aspect_ratio)
+    except Exception as gemini_err:
+        print(f"Switching to Cloudflare image fallback ({gemini_err})", flush=True)
+        return generate_image_with_cloudflare(prompt_text, width=width, height=height)
 
 
 def generate_and_save_recipe_images(image_prompt, slug):
-    """Creates a clean 1200x800 horizontal Blogger image plus a vertical companion shot for pins."""
+    """Generates a watermark-free 1200x800 horizontal Blogger image plus a companion shot for Pin 2."""
     os.makedirs("images", exist_ok=True)
     timestamp = int(time.time())
     hero_filename = f"{slug[:40]}-{timestamp}.jpg"
     hero_path = os.path.join("images", hero_filename)
 
-    photo_style = (
-        f"{image_prompt}, editorial food photography, soft natural daylight from left window, "
-        f"rustic dark wood table, ceramic plate with small dipping bowl and fresh herbs, "
-        f"crisp golden texture, shallow depth of field, high resolution, clean photo, no text, no logo, no watermark"
+    hero_prompt = (
+        f"Editorial food photography of {image_prompt}. Soft bright natural daylight coming from a window on the left, "
+        f"served on a ceramic plate on a rustic wooden kitchen table with a small dipping sauce bowl, fresh herbs, and fork. "
+        f"Golden crispy air-fried texture, shallow depth of field, magazine-quality DSLR photo, no text, no watermark."
     )
 
-    raw_landscape = fetch_clean_image_bytes(photo_style, 1200, 800, timestamp)
-    hero_img = strip_bottom_watermark_bar(raw_landscape)
+    raw_hero = fetch_watermark_free_image(hero_prompt, aspect_ratio="3:2", width=1024, height=704)
+    hero_img = ImageOps.fit(raw_hero, (1200, 800), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
     hero_img.save(hero_path, "JPEG", quality=93)
 
-    # Also generate a vertical companion image (1000x1250) so Pin 2's collage has two distinct angles
-    detail_style = (
-        f"{image_prompt}, close-up plated portion on rustic wooden board with fork or spoon, "
-        f"bright natural window light, fresh herb garnish, appetizing food photography, no text, no logo, no watermark"
+    detail_prompt = (
+        f"Close-up editorial food photo of {image_prompt} served on a wooden board or air fryer basket with fresh herbs and dipping sauce, "
+        f"bright natural window lighting, crispy appetizing details, DSLR macro food photography, no text, no watermark."
     )
     try:
-        raw_detail = fetch_clean_image_bytes(detail_style, 1000, 1250, timestamp + 7)
-        detail_img = strip_bottom_watermark_bar(raw_detail)
-    except Exception:
+        raw_detail = fetch_watermark_free_image(detail_prompt, aspect_ratio="4:3", width=1024, height=768)
+        detail_img = ImageOps.fit(raw_detail, (1200, 800), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+    except Exception as e:
+        print(f"Companion image skipped, reusing main shot for Pin 2 collage: {e}", flush=True)
         detail_img = hero_img.copy()
 
     cdn_url = f"https://cdn.jsdelivr.net/gh/{GITHUB_REPO}@main/images/{hero_filename}"
@@ -414,7 +487,6 @@ def render_pin2_collage_style(hero_path, detail_img, output_path, headline, subt
 
     pin.paste(top_photo, (0, 0))
 
-    # Cream center band (y=540 to y=890)
     banner_top, banner_bottom = 540, 890
     draw.rectangle([(0, banner_top), (W, banner_bottom)], fill=(247, 243, 237))
 
@@ -428,7 +500,6 @@ def render_pin2_collage_style(hero_path, detail_img, output_path, headline, subt
         draw.text(((W - tw) // 2, y_cursor), line, font=main_font, fill=(32, 52, 74))
         y_cursor += th + 8
 
-    # Dotted divider line
     dot_y = y_cursor + 12
     for x in range(220, W - 220, 18):
         draw.ellipse([(x, dot_y), (x + 6, dot_y + 6)], fill=(195, 175, 145))
@@ -443,7 +514,6 @@ def render_pin2_collage_style(hero_path, detail_img, output_path, headline, subt
         draw.text(((W - tw) // 2, y_cursor), line, font=sub_font, fill=(32, 52, 74))
         y_cursor += th + 10
 
-    # White pill badge for domain
     pill_font = load_font(30, bold=True)
     p_bbox = draw.textbbox((0, 0), SITE_DOMAIN, font=pill_font)
     pw = p_bbox[2] - p_bbox[0]
@@ -466,7 +536,6 @@ def render_pin2_collage_style(hero_path, detail_img, output_path, headline, subt
 
     pin.paste(bottom_photo, (0, banner_bottom))
 
-    # Bottom dark footer strip (y=1425 to 1500)
     footer_y = 1425
     draw.rectangle([(0, footer_y), (W, H)], fill=(38, 58, 79))
     tagline = "Bringing Delicious Recipes to Your Kitchen"
